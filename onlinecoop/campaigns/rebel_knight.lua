@@ -205,6 +205,7 @@ function coop_duel_tear(e,ca)
   or d.round<(d.tear_ready or 3) or not ca or ca.team~=0 or not ca.sl or ca.sl.ca~=ca then return end
  d.busy=true;d.input=false;d.tear_ready=d.round+3
  remove_buts()
+ if type(onlinecoop_net_tear)=="function" then onlinecoop_net_tear(ca) end
  tear_apart(ca,function()
   if mode.coop_duel~=d or d.finished then return end
   d.busy=false
@@ -463,6 +464,13 @@ function coop_duel_spear_strike(e)
  end)
  return true
 end
+-- A shove is never an attack. The automatic close stab is checked when the
+-- Knight takes his action, so a boss shoved against the King in that same turn
+-- would spear him immediately. Remember the shove and let the stab wait for
+-- the next turn: push now, spear next round.
+function coop_duel_mark_push(d)
+ if d then d.push_turn=(mode and mode.turns) or 0 end
+end
 function coop_duel_action(e)
  local d=mode.coop_duel
  if not d or d.finished or e~=coop_duel_live() or d.action_turn==mode.turns then return false end
@@ -473,9 +481,14 @@ function coop_duel_action(e)
   -- The locked spear was paid for last turn and resolves before the automatic
   -- close stab, so a charging Knight cannot also stab for free.
   if d.spear then coop_duel_spear_strike(e)
-  -- Resolve the previous position's close attack. Never hit on arrival.
+  -- Resolve the previous position's close attack. Never hit on arrival, and
+  -- never hit on the same turn a pawn shoved him into contact: push now, stab
+  -- next round instead of spearing the King the moment he lands.
   elseif not e.peace and not hero.cloaked and coop_duel_close(e,hero.sq) then
-   coop_duel_stab(e)
+   if d.push_turn==mode.turns then
+    if _log then _log("[COOP DUEL] stab held: Knight was shoved into contact this turn") end
+    coop_duel_offer(e)
+   else coop_duel_stab(e) end
   else coop_duel_offer(e) end
  end)
  return true
@@ -499,6 +512,7 @@ function coop_duel_pawn_push(piece,destination)
  if coop_duel_contains(piece.sq,nx,ny) then return end
  mode.coop_duel_pushing=true
  move_piece(e,gsq(nx,ny),function() end)
+ coop_duel_mark_push(d)
  mode.coop_duel_pushing=nil
  if _log then
   _log("[COOP DUEL] white pawn pushed Rebel Knight "
@@ -534,6 +548,7 @@ function coop_duel_pawn_shove_after(piece,destination)
  mode.coop_duel_pushing=true
  move_piece(e,gsq(nx,ny),function() end)
  move_piece(piece,front,function() end)
+ coop_duel_mark_push(d)
  mode.coop_duel_pushing=nil
  if _log then
   _log("[COOP DUEL] white pawn shoved Rebel Knight to "
@@ -653,6 +668,7 @@ function coop_duel_pawn_shove_phase()
        q.p.ready=false
        move_piece(q.p,q.front,function() end)
       end
+      coop_duel_mark_push(d)
       mode.coop_duel_pushing=nil
       if _log then
        _log("[COOP DUEL] armed pawn shoved Knight to " .. coop_string(nx) .. "," .. coop_string(ny)

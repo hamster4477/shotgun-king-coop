@@ -23,6 +23,24 @@ function charnier_menu()
     raid_menu()
 end
 function start()
+    local resume = mode and mode.coop_resume_checkpoint
+    if resume then
+        if type(SAVE) == "table" and type(SAVE.coop_charnier) == "table" and type(resume.burdens) == "table" then
+            SAVE.coop_charnier.burdens = resume.burdens
+        end
+        mode.lvl_max = (resume.lvl_max and resume.lvl_max > 0) and resume.lvl_max or HOUSE_MAX
+        mode.upgrades = {}
+        for index in all((SAVE and SAVE.coop_charnier and SAVE.coop_charnier.burdens) or {}) do
+            local burden = BURDENS and BURDENS[index + 1]
+            if burden then add(mode.upgrades, burden) end
+        end
+        coop_raid_apply_brands()
+        if type(SAVE) == "table" and type(SAVE.coop_charnier) == "table" then
+            SAVE.coop_charnier.ingame = 1
+        end
+        coop_start_run()
+        return
+    end
     charnier_menu()
 end
 function coop_stats_continue()
@@ -61,6 +79,7 @@ function on_hero_death()
     if mode.coop_stats then mode.coop_stats.running=false end
     SAVE.coop_charnier.defeat=1
     SAVE.coop_charnier.ingame=nil
+    coop_checkpoint_clear()
     gameover(function() coop_show_run_stats(false) end)
 end
 function get_slot_data(team,i)

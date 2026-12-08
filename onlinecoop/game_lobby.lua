@@ -4,7 +4,11 @@
 -- another mod's folder and crash with "could not create .../lan/lobby/...".
 local config=file("lan/lobby-config.txt")
 local token=config and match(config,"^LB1|([a-f0-9]+)|END$")
-local base=token and #token==32 and "lan/lobby/"..token.."/" or nil
+local base_dir=token and #token==32 and "lan/lobby/"..token or nil
+local base=base_dir and base_dir.."/" or nil
+local function folder_ready(dir)
+    return dir and (type(isfolder)~="function" or isfolder(dir)) or false
+end
 local ui={open=false,poll=0,seq=0,port="27841",text="",external="",mapped=false,steam=false,addresses={},address=1,state="ready",message="",cursor=0,mx=-100,my=-100}
 local function label(zh,en) return current_lang=="simplified_chinese" and zh or en end
 local function split(s)
@@ -58,10 +62,10 @@ end
 ui.rooms={}; ui.visible_rooms={}; ui.adapters={}; ui.room_page=0
 local function browsing(enabled)
     ui.nearby=enabled; ui.focus=nil; ui.message=""; ui.visible_rooms={}
-    if base then file(base.."discover.txt",enabled and "ON" or "OFF") end
+    if base and folder_ready(base_dir) then file(base.."discover.txt",enabled and "ON" or "OFF") end
 end
 local function request(role,ip,port,key)
-    if not base then return end
+    if not base or not folder_ready(base_dir) then return end
     browsing(false)
     if role~="cancel" then ui.last_request={role,ip,port,key} end
     ui.seq=ui.seq+1
@@ -269,7 +273,7 @@ local function copy_invite()
             ui.message=label("请填写有效的对外地址:端口","Enter a valid public hostname:port")
             return false
         end
-        file("lan/public-endpoint.txt",ui.external)
+        if folder_ready("lan") then file("lan/public-endpoint.txt",ui.external) end
         ip,port=host,public_port
     end
     clipboard("SKCOOP1|"..ip..":"..port.."|"..key)
@@ -349,7 +353,7 @@ prepend("_update",function()
         elseif ui.mapped and (ready or ui.state=="waiting") and inside(left,92,194,17) then focus("external")
         elseif ui.mapped and (ready or ui.state=="waiting") and inside(left+200,92,64,17) then
             local host,port=public_endpoint(clipboard())
-            if host then ui.external=host..":"..port; file("lan/public-endpoint.txt",ui.external); focus("external")
+            if host then ui.external=host..":"..port; if folder_ready("lan") then file("lan/public-endpoint.txt",ui.external) end; focus("external")
             else ui.message=label("请复制 TCP 对外地址:端口","Copy TCP public hostname:port") end
 
             else ui.focus=nil end
@@ -378,7 +382,7 @@ prepend("_update",function()
         if hit(L.nearby) and ready then browsing(true); ui.room_page=0
         elseif hit(L.back) then leave(); return
         elseif hit(L.tunnel) and not ui.steam then ui.settings=true; ui.focus=nil; ui.message=""
-        elseif hit(L.create) and available and ready then
+        elseif hit(L.create) and available and (ready or (ui.state=="waiting" and ui.invite and ui.invite~="-")) then
             -- One button for both steps: a live room only re-copies its invite,
             -- otherwise create the room and copy once the broker publishes it.
             if ui.invite and ui.invite~="-" and ui.state=="waiting" then
@@ -388,7 +392,7 @@ prepend("_update",function()
                 if ui.mapped and not public_endpoint(ui.external) then
                     ui.message=label("请填写对外域名或 IP:端口","Enter public hostname or IP:port")
                 elseif port and port>=1024 and port<=65535 then
-                    if ui.mapped then file("lan/public-endpoint.txt",ui.external) end
+                    if ui.mapped and folder_ready("lan") then file("lan/public-endpoint.txt",ui.external) end
                     ui.hosting=true; ui.copy_pending=true
                     request(ui.steam and "steamhost" or (ui.mapped and "hostmapped" or "host"),
                         ui.steam and "127.0.0.1" or (ui.addresses[ui.address] or "127.0.0.1"),port,"-")
@@ -520,7 +524,9 @@ append("_draw",function()
         }
         message=errors[ui.error] or message
     end
-    if not live() then message=label("助手未启动，请通过联机启动器运行","Use an Online Co-op launcher to enable networking") end
+    if base_dir and not folder_ready(base_dir) then
+        message=label("请将合作模组放到模组列表最底部，或用联机启动器启动","Place Online Co-op last in Mods, or use the Online Co-op launcher")
+    elseif not live() then message=label("助手未启动，请通过联机启动器运行","Use an Online Co-op launcher to enable networking") end
     lprint(message,MCW/2,L.message_y,message_color(ui.state),1)
     -- Retry only appears after a failed or dropped attempt: leaving the lobby
     -- already releases the connection, so a permanent cancel button was noise.

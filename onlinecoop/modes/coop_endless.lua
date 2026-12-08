@@ -15,5 +15,6 @@ function on_hero_death()
     mode.coop_run_active=false
     mode.coop_opening_king_turn=false
     SAVE.coop_endless_best=max(SAVE.coop_endless_best or 0,mode.lvl or 0)
+    coop_checkpoint_clear()
     gameover(function() coop_show_run_stats(false) end)
 end

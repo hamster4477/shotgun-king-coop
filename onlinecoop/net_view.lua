@@ -121,7 +121,6 @@ function onlinecoop_net_client_input()
         remove_buts()
         n.menu_retired=true
     end
-    if btnp("online_cards",0) then n.card_page=(n.card_page or 0)+1 end
     if n.draft and n.draft.active then
         if btnp("online_lclick",0) and time()-n.draft.started>=.4 then
             for row=1,2 do
@@ -345,19 +344,27 @@ local function net_draw_events(s,left)
 end
 -- Read-only local tooltip: no native buttons/entities or network hover traffic.
 -- Build the native description once per hover, not once per rendered frame.
-function onlinecoop_card_tooltip(card,mx,my)
+function onlinecoop_card_tooltip(card,mx,my,flipped)
     local n=mode.net
     if not card then n.card_tooltip=nil;return end
     local old=n.card_tooltip
-    if not old or old.card~=card or old.language~=current_lang then
-        local text=(get_lang(card.id) or card.id).."|"..get_desc(card,true)
+    if not old or old.card~=card or old.flipped~=flipped or old.language~=current_lang then
+        local desc
+        if flipped then
+            -- get_desc words the exhausted state from identity plus condition alone;
+            -- the live card entity and its counters stay on the host.
+            desc=get_desc({id=card.id,flip_on=card.flip_on,flipped=true})
+        else
+            desc=get_desc(card,true)
+        end
+        local text=(get_lang(card.id) or card.id).."|"..desc
         text=sbs(sbs(text,"|","\n"),"%$",lang.degree_symbol)
         local lines={};local first=1
         for i=1,#text do
             if sub(text,i,i)=="\n" then add(lines,sub(text,first,i-1));first=i+1 end
         end
         add(lines,sub(text,first))
-        old={card=card,language=current_lang,lines=lines};n.card_tooltip=old
+        old={card=card,flipped=flipped,language=current_lang,lines=lines};n.card_tooltip=old
     end
     local w=min(144,MCW-8);local tw=w-12
     local height=0
@@ -375,39 +382,176 @@ function onlinecoop_card_tooltip(card,mx,my)
     for i,line in ipairs(old.lines) do cy=pprint(line,x+4,cy,tw,i==1 and 4 or 3,0) end
     spritesheet("gfx");sprgrid(16,16)
 end
-local function net_card_panels(s,mx,my)
-    local teams={[0]={},[1]={}}
-    for _,card in ipairs(s.cards) do add(teams[card[3]],card) end
-    local pages=max(1,ceil(max(#teams[0],#teams[1])/10))
-    local page=(mode.net.card_page or 0)%pages
-    local hovered
-    for team=0,1 do
-        for i=1,10 do
-            local x=(team==0 and 8 or MCW-56)+((i-1)%2)*24
-            local y=14+((i-1)-(i-1)%2)/2*32
-            local card=teams[team][page*10+i]
-            if card then
-                spritesheet(CARDS[card[1]].spsheet or "cards"); sprgrid(24,32,10); spr(card[2],x,y)
-                if net_inside(mx,my,x,y,22,30) then hovered=CARDS[card[1]] end
-            else coop_draw_empty_soul_slot(nil,x,y) end
+-- Native turns a card in 20 frames (flip_co +.05/frame) and keeps only the
+-- settled flag. The guest replays that turn locally whenever the snapshot's
+-- flipped bit changes, so condition cards read as exhausted on both screens.
+local function net_flip_co(x,y,card)
+    local n=mode.net
+    if not n then return 0 end
+    local key=x..","..y
+    local st=n.card_flip and n.card_flip[key]
+    local target=card[6]==1 and 1 or 0
+    local now=time()
+    if not st or st.catalog~=card[1] then
+        st={catalog=card[1],co=target,target=target,at=now}
+        n.card_flip=n.card_flip or {}
+        n.card_flip[key]=st
+        return st.co
+    end
+    st.target=target
+    local frames=(now-st.at)*60
+    st.at=now
+    if st.co<target then st.co=min(1,st.co+.05*frames)
+    elseif st.co>target then st.co=max(0,st.co-.05*frames) end
+    if st.co==0 and target==0 then n.card_flip[key]=nil end
+    return st.co
+end
+local function net_draw_flipped(x,y,card,co)
+    -- 180-degree turn: trig takes turns, so the width runs 24 -> -24 and the
+    -- team's back shows once the face has passed edge-on. The solid plate is
+    -- the native shadow, drawn one pixel wide of the face.
+    local top=y-sin(co/2)*8
+    local dw=cos(co/2)*24
+    if type(apal)=="function" then
+        spritesheet("gfx")
+        apal(1)
+        sspr(48,72,24,32,x+13-dw/2,y+1,dw,32)
+        if type(pal_rst)=="function" then pal_rst() else pal() end
+    end
+    if dw>0 then
+        local definition=CARDS[card[1]]
+        spritesheet(definition.spsheet or "cards")
+        sspr((card[2]%10)*24,flr(card[2]/10)*32,24,32,x+12-dw/2,top,dw,32)
+    else
+        spritesheet("gfx")
+        sspr(48+card[3]*24,72,24,32,x+12+dw/2,top,-dw,32)
+    end
+    spritesheet("gfx"); sprgrid(16,16)
+end
+-- Native tear_apart waits 12 frames between the seam sparks and the cut, so the
+-- guest hides the card at the same point instead of leaving a whole card under
+-- the two halves while the snapshot catches up.
+local function net_tear_hides(x,y)
+    local list=mode.net and mode.net.tear_fx
+    if not list then return false end
+    for _,f in ipairs(list) do
+        if f.x==x and f.y==y and (time()-f.started)*60>=12 then return true end
+    end
+    return false
+end
+function onlinecoop_tear_fx(x,y,gid,sheet)
+    local n=mode and mode.net
+    if not n or type(x)~="number" or type(y)~="number" or type(gid)~="number" then return end
+    n.tear_fx=n.tear_fx or {}
+    n.tear_fx[#n.tear_fx+1]={x=x,y=y,gid=gid,sheet=sheet or "cards",started=time()}
+    if type(sfx)=="function" then sfx("tear_up",.5) end
+end
+local tear_mask_cache
+local function net_tear_mask()
+    if tear_mask_cache then return tear_mask_cache end
+    if type(sget)~="function" then return nil end
+    -- Always sample the native cut mask from "cards" so custom spritesheets
+    -- (such as coop_cards) split cleanly even if they omit the mask region.
+    spritesheet("cards")
+    local mask={}
+    for dy=0,28 do
+        local row={}
+        for dx=0,21 do row[dx]=min(sget(240+dx,dy)-1,1) end
+        mask[dy]=row
+    end
+    tear_mask_cache=mask
+    return mask
+end
+function onlinecoop_draw_tear_fx(n)
+    local list=n.tear_fx
+    if not list then return end
+    for i=#list,1,-1 do
+        local f=list[i]
+        local age=flr((time()-f.started)*60)
+        if age>52 then list[i]=list[#list]; list[#list]=nil
+        elseif age<=8 then
+            -- Same 22x29 seam sprite, palette swap and four-frame spread as
+            -- native tear_apart's three cut lines.
+            spritesheet("cards")
+            palt(1,true); palt(2,true); pal(3,5)
+            for k=-1,1 do sspr(240,0,22,29,f.x+k+.5-k*min(age,4)/4,f.y) end
+            palt(); pal()
+            spritesheet("gfx")
+        elseif age>=12 then
+            -- Native cut: the mask at 240..261 splits the face into two halves
+            -- that slide apart over 40 frames, each carrying its own shadow.
+            local mask=net_tear_mask()
+            if mask then
+                local t=min(1,max(0,(age-12)/40))
+                local ease=type(ease_in)=="function" and ease_in(t) or t*t
+                spritesheet(f.sheet)
+                for half=0,1 do
+                    local px=f.x+(half*2-1)*8*ease
+                    local py=f.y-1
+                    local bx=(f.gid%10)*24
+                    local by=flr(f.gid/10)*32
+                    for k=0,1 do
+                        local sdy=(1-k)*20
+                        for dx=0,21 do for dy=sdy,28 do
+                            if mask[dy][dx]==half then
+                                if k==0 then
+                                    pset(px+dx+2,py+dy+2,bright(pget(px+dx,py+dy),-1))
+                                else
+                                    pset(px+dx,py+dy,sget(bx+dx,by+dy))
+                                end
+                            end
+                        end end
+                    end
+                end
+                spritesheet("gfx")
+            end
         end
     end
-    if pages>1 then
-        local draft=mode.net.draft and mode.net.draft.active
-        lprint("C "..(page+1).."/"..pages,draft and MCW-56 or 8,174,3)
+    if #list==0 then n.tear_fx=nil end
+end
+local function net_card_panels(s,mx,my)
+    -- Draw on the authoritative slot coordinates instead of a packed list. A
+    -- torn card therefore leaves the native slot frame behind, exactly where
+    -- it was, and never pulls the cards above or below it into the gap.
+    local hovered
+    local hovered_flipped
+    for _,card in ipairs(s.cards) do
+        local x,y=card[4],card[5]
+        if type(x)=="number" and type(y)=="number" then
+            spritesheet("gfx")
+            sspr(24,72,24,32,x,y)
+            if card[1]~=0 and not net_tear_hides(x,y) then
+                local definition=CARDS[card[1]]
+                if definition then
+                    local co=net_flip_co(x,y,card)
+                    if co>0 then
+                        net_draw_flipped(x,y,card,co)
+                    else
+                        spritesheet(definition.spsheet or "cards"); sprgrid(24,32,10)
+                        spr(card[2],x,y)
+                    end
+                    if net_inside(mx,my,x,y,22,30) then
+                        hovered=definition
+                        hovered_flipped=card[6]==1
+                    end
+                end
+            end
+        end
     end
-    return hovered
+    spritesheet("gfx"); sprgrid(16,16)
+    return hovered,hovered_flipped
 end
 -- Consume only this frame's hover after bells and waiting-game overlays draw.
 function onlinecoop_draw_card_tooltip_overlay()
     local n=mode and mode.net
     if not n or n.role~="client" then return end
     local card=n.card_tooltip_pending
-    n.card_tooltip_pending=nil
-    onlinecoop_card_tooltip(card,n.mouse_x or 0,n.mouse_y or 0)
+    local flipped=n.card_tooltip_flipped
+    n.card_tooltip_pending=nil;n.card_tooltip_flipped=nil
+    onlinecoop_card_tooltip(card,n.mouse_x or 0,n.mouse_y or 0,flipped)
 end
 function onlinecoop_net_draw_client()
-    if mode and mode.net then mode.net.card_tooltip_pending=nil end
+    if mode and mode.net then mode.net.card_tooltip_pending=nil;mode.net.card_tooltip_flipped=nil end
     if mode and mode.coop_stats_screen then return end
     if not mode or mode.id~="coop" or not mode.net then return end
     local n=mode.net
@@ -445,11 +589,13 @@ function onlinecoop_net_draw_client()
         return
     end
     if n.draft and n.draft.active and not n.clip_client then
-        local hovered=s and net_card_panels(s,n.mouse_x or 0,n.mouse_y or 0)
+        local hovered,hovered_flipped
+        if s then hovered,hovered_flipped=net_card_panels(s,n.mouse_x or 0,n.mouse_y or 0) end
         local _,draft_hover=onlinecoop_draw_draft()
         draw_draft_shortcuts()
         lprint(connection_label(n),4,176,4)
-        n.card_tooltip_pending=draft_hover or hovered
+        if draft_hover then hovered=draft_hover;hovered_flipped=nil end
+        n.card_tooltip_pending=hovered;n.card_tooltip_flipped=hovered_flipped
         return
     end
     if not s or s.board==0 then
@@ -464,7 +610,8 @@ function onlinecoop_net_draw_client()
     if n.remote_choices and not onlinecoop_playback_busy() then player=2 end
     coop_draw_turn_indicator(player,player~=nil)
     local left=(MCW-128)/2
-    local hovered_card=net_card_panels(s,mx,my)
+    local hovered_card,hovered_flipped=net_card_panels(s,mx,my)
+    onlinecoop_draw_tear_fx(n)
     local can_input=phase==2 and not n.pending and not onlinecoop_playback_busy() and not onlinecoop_events_busy() and not (n.await_revision and n.revision<=n.await_revision)
     local hover_piece=onlinecoop_net_hover_piece(s,mx,my,left)
     if not onlinecoop_has_board_frame(s) then
@@ -601,37 +748,40 @@ function onlinecoop_net_draw_client()
     -- net_corners over them would duplicate their differing pixel geometry.
     -- The earlier local corners remain the fallback when no frame is ready.
     onlinecoop_draw_board_frame(s,left)
-    if n.remote_choices then onlinecoop_choices_draw();return end
-    if can_input then for _,p in ipairs(s.attacks) do
-        local x,y=left+p[1]*16,30+p[2]*16
-        if net_inside(mx,my,x,y,16,16) then
-            local spear=false
-            for _,u in ipairs(s.units) do if u[1]==s.knight then
-                spear=s.ui[15]==1 and (abs(u[2]-p[1])==2 or abs(u[3]-p[2])==2)
-            end end
-            if spear then coop_draw_knight_spear_icon(x,y) else coop_draw_knight_blade_icon(x,y) end
-        end
-    end end
-    local hint=net_label("Tab 跳过  /  右键取消灵魂","Tab: skip  /  Right click: cancel soul")
-    if onlinecoop_playback_busy() then hint=onlinecoop_playback_hint()
-    elseif n.pending then hint=net_label("等待房主确认……","Waiting for host confirmation...")
-    elseif phase==2 and onlinecoop_events_busy() then hint=net_label("等待动作播放完毕……","Finishing animations...")
-    elseif n.last_result and n.last_result~="ok" and n.last_result~="duplicate" and time()-(n.result_at or 0)<2 then
-        hint=net_label("状态已变化，请按新提示操作","State changed; choose from the new targets")
-    elseif hover_soul then
-        -- id 0 is the soldier soul that Cannon Fodder drops; column 4 tells an
-        -- empty slot apart from it.
-        local names={[0]=net_label("士兵灵魂","Soldier soul"),[1]=net_label("骑士灵魂","Knight soul"),[2]=net_label("主教灵魂","Bishop soul"),[3]=net_label("城堡灵魂","Rook soul")}
-        hint=hover_soul[4]==1 and (names[hover_soul[2]] or net_label("灵魂","Soul"))
-            or net_label("空灵魂槽","Empty soul slot")
-        if ui[12]==1 and hover_soul[2]==1 then hint=hint..net_label("：点击复活黑骑士"," : revive Knight")
-        elseif hover_soul[3]==1 and phase==2 then hint=hint..net_label("：选择后点击目标格"," : select, then choose target") end
-    elseif hovered_card then hint=lang[hovered_card.id] or hovered_card.id
-    elseif hover_piece then
-        hint=onlinecoop_net_piece_name(hover_piece).."  "..net_label("等待 ","Wait ")..hover_piece[8]
-    elseif ui[11]>0 then hint=net_label("点击目标格确认，右键取消","Click a target to confirm; right click cancels") end
-    lprint(onlinecoop_signals_hint() or hint,MCW/2,174,4,1)
-    n.card_tooltip_pending=hovered_card
+    if n.remote_choices then
+        onlinecoop_choices_draw()
+    else
+        if can_input then for _,p in ipairs(s.attacks) do
+            local x,y=left+p[1]*16,30+p[2]*16
+            if net_inside(mx,my,x,y,16,16) then
+                local spear=false
+                for _,u in ipairs(s.units) do if u[1]==s.knight then
+                    spear=s.ui[15]==1 and (abs(u[2]-p[1])==2 or abs(u[3]-p[2])==2)
+                end end
+                if spear then coop_draw_knight_spear_icon(x,y) else coop_draw_knight_blade_icon(x,y) end
+            end
+        end end
+        local hint=net_label("Tab 跳过  /  右键取消灵魂","Tab: skip  /  Right click: cancel soul")
+        if onlinecoop_playback_busy() then hint=onlinecoop_playback_hint()
+        elseif n.pending then hint=net_label("等待房主确认……","Waiting for host confirmation...")
+        elseif phase==2 and onlinecoop_events_busy() then hint=net_label("等待动作播放完毕……","Finishing animations...")
+        elseif n.last_result and n.last_result~="ok" and n.last_result~="duplicate" and time()-(n.result_at or 0)<2 then
+            hint=net_label("状态已变化，请按新提示操作","State changed; choose from the new targets")
+        elseif hover_soul then
+            -- id 0 is the soldier soul that Cannon Fodder drops; column 4 tells an
+            -- empty slot apart from it.
+            local names={[0]=net_label("士兵灵魂","Soldier soul"),[1]=net_label("骑士灵魂","Knight soul"),[2]=net_label("主教灵魂","Bishop soul"),[3]=net_label("城堡灵魂","Rook soul"),[12]=net_label("刺客灵魂","Slayer soul"),[13]=net_label("典狱长灵魂","Warden soul")}
+            hint=hover_soul[4]==1 and (names[hover_soul[2]] or net_label("灵魂","Soul"))
+                or net_label("空灵魂槽","Empty soul slot")
+            if ui[12]==1 and hover_soul[2]==1 then hint=hint..net_label("：点击复活黑骑士"," : revive Knight")
+            elseif hover_soul[3]==1 and phase==2 then hint=hint..net_label("：选择后点击目标格"," : select, then choose target") end
+        elseif hovered_card then hint=lang[hovered_card.id] or hovered_card.id
+        elseif hover_piece then
+            hint=onlinecoop_net_piece_name(hover_piece).."  "..net_label("等待 ","Wait ")..hover_piece[8]
+        elseif ui[11]>0 then hint=net_label("点击目标格确认，右键取消","Click a target to confirm; right click cancels") end
+        lprint(onlinecoop_signals_hint() or hint,MCW/2,174,4,1)
+    end
+    n.card_tooltip_pending=hovered_card;n.card_tooltip_flipped=hovered_flipped
     if phase==6 or phase==7 then
         rectfill(left,82,left+127,104,1); rect(left,82,left+127,104,3)
         lprint(net_label(zh[phase],en[phase]),MCW/2,90,4,1)

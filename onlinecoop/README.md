@@ -132,10 +132,11 @@ The King acts first on the first turn of every floor. Subsequent turns normally 
 | 2P left-click a legal square/target | Move or attack with the Knight; rules are still resolved by the host. |
 | 2P Tab | Skip the Knight's action. |
 | 2P right-click | Cancel the selected soul. |
-| 2P C / V | Cycle card pages / soul pages when there are more than five soul slots. |
+| 2P V | Cycle soul pages when there are more than five soul slots. |
 | Either player: E, then click a square | Place one ping and leave ping mode. E again or right-click cancels. The lower-left exclamation button also enters ping mode. |
 | 2P click the upper/lower card pair | Suggest a pair to 1P; only 1P confirms the final selection. |
 | 2P left-click the bell | Notify 1P; both hear the same bell variant, with a local button animation; 0.3-second cooldown. |
+| 1P setup menu top-right Resume button or F8 | Resume from the start of the last floor reached after card selection (saved on the host across disconnects/restarts; auto-cleared on victory/defeat, or click `X` to clear). |
 
 A ping flashes on arrival, lasts about 3 seconds and disappears. Each player keeps one ping; a new one replaces their previous ping. Pings clear on a floor change. Changing a card suggestion plays a sound for 1P; repeating the same suggestion does not. Bell presses have a 5% chance of sound 3; otherwise sound 1 or 2 is chosen randomly.
 

@@ -102,10 +102,17 @@ function onlinecoop_choices_draw()
             end
         elseif b.label>0 then
             if c.kind==2 and b.label==7 and not c.sent then tear_available=true end
-            if b.label~=7 then rectfill(b.x,b.y,b.x+b.w-1,b.y+b.h-1,2) end
-            local color=c.sent and 3 or (b.label==7 and flr(time()*3)%2==0 and 4 or 5)
-            rect(b.x,b.y,b.x+b.w-1,b.y+b.h-1,color)
-            if b.label~=7 then lprint((zh and labels_zh or labels_en)[b.label],b.x+b.w/2,b.y+3,4,1) end
+            -- Label 7 sits on a native card slot, so inset it the way the host
+            -- insets its tear button; other labels keep the full clickable box.
+            if b.label==7 then
+                local color=c.sent and 3 or (flr(time()*3)%2==0 and 4 or 5)
+                rect(b.x+1,b.y+1,b.x+b.w-2,b.y+b.h-2,color)
+            else
+                rectfill(b.x,b.y,b.x+b.w-1,b.y+b.h-1,2)
+                local color=c.sent and 3 or 5
+                rect(b.x,b.y,b.x+b.w-1,b.y+b.h-1,color)
+                lprint((zh and labels_zh or labels_en)[b.label],b.x+b.w/2,b.y+3,4,1)
+            end
         end
     end
     if tear_available then coop_duel_draw_tear_notice(n,c.id) end

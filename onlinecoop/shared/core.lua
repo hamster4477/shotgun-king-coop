@@ -3,6 +3,7 @@ coop_controller = nil -- each mode entry starts with local input ownership
 require("shared/actions.lua")
 require("shared/turn_indicator.lua")
 require("shared/royal_cards.lua")
+require("shared/checkpoint.lua")
 require("campaigns/story.lua")
 require("campaigns/hidden_endings.lua")
 require("campaigns/new_job_ending.lua")
@@ -1693,7 +1694,7 @@ function coop_get_stable_buttons(allow_surrender_lock)
     local ok, buttons = pcall(get_all_buts)
     if not ok then
         if mode and not mode.coop_button_scan_error_logged and _log then
-            _log("[COOP UI] skipped invalid button tree: " .. tostring(buttons))
+            _log("[COOP UI] skipped invalid button tree: " .. coop_string(buttons))
             mode.coop_button_scan_error_logged = true
         end
         return nil
@@ -3081,6 +3082,27 @@ local function coop_install_core_hooks()
     -- new_turn
     append("init_new_turn", coop_on_new_turn, "coop_new_turn")
 
+    -- Native play() sets playing=true once all turn events and modals finish
+    -- and 1P's buttons are live. Release post-move / extra-turn locks here so
+    -- paths that call play() directly (e.g. wings, disrupt, extra turns after
+    -- stepping onto a Knight-vacated square) never leave 1P unable to move.
+    append("play", function()
+        if not is_coop_active() or playing ~= true then return end
+        if mode.coop_native_turn_in_progress or mode.coop_floor_transition
+            or coop_floor_is_ending() or mode.coop_auto_select_knight_pending
+            or mode.coop_select_king_pending then return end
+        if mode.coop_selected == "king" then
+            mode.coop_king_move_input_locked = nil
+            mode.coop_extra_king_action_pending = nil
+            mode.coop_penta_bonus_pending = nil
+            mode.coop_manual_king_turn_pending = nil
+            mode.coop_manual_king_turn_frames = nil
+            mode.coop_manual_king_enemy_turn_pending = nil
+            if mode.net and mode.net.role == "host" then mode.net.native_choice = nil end
+            coop_mute_king_button_on_knight_square()
+        end
+    end, "coop_play_unlock")
+
 end
 
 local function coop_on_new_level()
@@ -3949,17 +3971,28 @@ local function coop_update_turn_advance()
             coop_log("[COOP KING GHOST MOVE] not committed; turn unchanged")
             mode.coop_manual_king_turn_pending = nil
             mode.coop_manual_king_turn_frames = nil
+            mode.coop_king_move_input_locked = nil
         end
     end
     local manual_enemy_turn = mode.coop_manual_king_enemy_turn_pending
     if manual_enemy_turn then
         if mode.turns ~= manual_enemy_turn.turn or coop_floor_is_ending() then
             mode.coop_manual_king_enemy_turn_pending = nil
+        elseif playing == true and mode.coop_selected == "king"
+            and not (hero and hero.in_move)
+            and not coop_white_move_animation_pending()
+            and not mode.coop_native_turn_in_progress then
+            -- An extra King action (e.g. Joust/Pentagram/item) returned
+            -- directly to play() without advancing mode.turns. Release the
+            -- lock instead of re-issuing a duplicate turn.
+            mode.coop_manual_king_enemy_turn_pending = nil
+            mode.coop_king_move_input_locked = nil
+            mode.coop_extra_king_action_pending = nil
         else
             -- opp_turn() can return without advancing the turn when the King
             -- ends its extra action on the square of the Knight it just
             -- killed, so the turn stamp never changes and this handshake
-            -- waits forever. Re-issue the enemy turn instead of skipping it.
+            -- waits forever. Re-issue a full turn instead of skipping init_new_turn.
             manual_enemy_turn.frames = (manual_enemy_turn.frames or 0) + 1
             if manual_enemy_turn.frames >= 45
                 and not coop_white_move_animation_pending()
@@ -3971,7 +4004,8 @@ local function coop_update_turn_advance()
                 coop_log("[COOP UNSTICK] enemy turn did not advance; re-issuing"
                     .." floor=" .. coop_string(mode.lvl)
                     .. " turn=" .. coop_string(mode.turns))
-                if type(new_turn) == "function" then new_turn() end
+                if type(init_new_turn) == "function" then init_new_turn()
+                elseif type(new_turn) == "function" then new_turn() end
             end
         end
     end
@@ -4578,6 +4612,8 @@ function initialize()
     coop_install_turn_hooks()
     coop_install_input_hooks()
     coop_install_soul_hooks()
+    coop_checkpoint_invalidate()
+    coop_checkpoint_install_ui()
 end
 
 -- ==================== Game Procedure ====================
@@ -4670,6 +4706,7 @@ end
 
 function coop_show_run_stats(won)
     if mode.coop_stats_screen then return end
+    coop_checkpoint_clear()
     local stats = mode.coop_stats
     if not stats then
         if won then init_menu() else end_game() end
@@ -4751,7 +4788,13 @@ function start()
     if not mode or mode.id ~= "coop" then return end
     if mode.coop_start_begin == time() then return end
     mode.coop_start_begin = time()
-    if intro and not DEV then
+    local resume = mode.coop_resume_checkpoint
+    mode.coop_resume_checkpoint = nil
+    if resume then
+        intro = false
+        if ranks and #ranks > 0 then mode.ranks_index = mid(0, resume.rank or 0, #ranks - 1) end
+        if weapons and #weapons > 0 then mode.weapons_index = mid(0, resume.weapon or 0, #weapons - 1) end
+    elseif intro and not DEV then
         intro = false
         coop_start_story(false, start)
         return
@@ -4941,6 +4984,11 @@ function start()
             end
         end, "coop_dev_wild_buttons")
     end
+    if resume then
+        coop_checkpoint_apply(resume)
+        new_level()
+        return
+    end
     mode.lvl = mode.coop_initial_floor or 0
     mode.turns = 0
     mode.ai_lvl = 0
@@ -4995,6 +5043,9 @@ end
 
 function next_floor()
     mode.lvl = mode.lvl + 1
+    -- Save floor-start checkpoint after card selection so a disconnect or crash
+    -- can resume cleanly from the start of this floor.
+    coop_checkpoint_save()
     -- Set this before new_level creates the board and dispatches its opening
     -- turn. Later rounds on this floor still use Knight, then King.
     mode.coop_opening_king_turn = true
@@ -5118,6 +5169,7 @@ end
 
 function on_hero_death()
     if mode.coop_duel and not mode.coop_duel.finished then coop_duel_finish("knight");return end
+    coop_checkpoint_clear()
     if mode.coop_stats then mode.coop_stats.running = false end
     mode.coop_run_active = false
     mode.coop_opening_king_turn = false
@@ -5826,7 +5878,7 @@ if type(prepend)=="function" then prepend("new_level", function()
     end
 end, "coop_dev_run_floor") end
 if type(append)=="function" then append("_update", function()
-    if mode.dev_run_applied or not mode or mode.id ~= "coop" then return end
+    if not mode or mode.id ~= "coop" or mode.dev_run_applied then return end
     if not (hero and hero.sq) then return end
     local cfg = coop_dev_run_parse()
     if not cfg then mode.dev_run_applied = true return end

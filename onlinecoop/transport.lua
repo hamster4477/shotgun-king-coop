@@ -13,7 +13,10 @@ if type(file) ~= "function" or type(append) ~= "function" or type(match) ~= "fun
     _log(prefix .. "UNSUPPORTED: required SUGAR functions missing")
     return
 end
-local session,role,base=nil,"offline",nil
+local session,role,base,base_dir=nil,"offline",nil,nil
+local function base_ready()
+    return base and base_dir and (type(isfolder)~="function" or isfolder(base_dir)) or false
+end
 local last_config,next_config=nil,0
 local tx, rx, next_poll, next_status = 0, 0, 0, 0
 local status, previous_status = "waiting", nil
@@ -31,7 +34,7 @@ local function track_out(first,last)
     out_tail=out_tail+1;out_groups[out_tail]={first=first,last=last}
 end
 local function flush_animation()
-    if batch_count==0 or not base then return end
+    if batch_count==0 or not base_ready() then return end
     local packet=batch_body
     if batch_count>1 then
         packet="OCB1|"..session.."|"..batch_first.."|"..batch_count.."|END\n"..packet
@@ -48,8 +51,8 @@ local function configure(text)
     local version,sid,who
     if text then version,sid,who=match(text,"^OC([23])|([a-f0-9]+)|([a-z]+)|END$") end
     if sid and #sid==32 and (who=="host" or who=="client") then
-        session,role,base=sid,who,"lan/"..sid.."/"; status="waiting"
-    else session,role,base=nil,"offline",nil; status="idle" end
+        session,role,base_dir,base=sid,who,"lan/"..sid,"lan/"..sid.."/"; status="waiting"
+    else session,role,base_dir,base=nil,"offline",nil,nil; status="idle" end
     tx,rx=0,0;next_poll,next_status=0,0;data_queue,data_head,data_tail={},1,0
     batch_enabled=version=="3"
     batch_first,batch_count,batch_body=0,0,""
@@ -93,8 +96,10 @@ function onlinecoop_lan.send(kind, payload)
         batch_first,batch_count,batch_body=0,0,""
         local detail="Session message limit reached (300000); restart both games. / 联机消息达到上限，请双方重启游戏。"
         _log(prefix..detail)
-        file(base.."error.txt",detail)
-        file(base.."stop.txt","stop")
+        if base_ready() then
+            file(base.."error.txt",detail)
+            file(base.."stop.txt","stop")
+        end
         return false
     end
     if kind ~= "ping" and kind ~= "pong" and kind ~= "data" then return false end
@@ -106,6 +111,7 @@ function onlinecoop_lan.send(kind, payload)
     if not animation then flush_animation() end
     -- Visual frames are disposable. Leave the FIFO room for gameplay traffic.
     if kind=="data" and sub(payload,1,3)=="F1," and not onlinecoop_lan.can_send_visual() then return false end
+    if not base_ready() then return false end
     local record="OC1|"..session.."|"..(tx+1).."|"..kind.."|"..payload.."|END"
     if animation and (batch_count>=16 or #batch_body+#record+96>65536) then flush_animation() end
     tx = tx + 1
@@ -127,7 +133,7 @@ append("_update", function()
         local config=file("lan/config.txt")
         if config~=last_config then configure(config) end
     end
-    if not base then return end
+    if not base_ready() then return end
     -- At most one game frame of aggregation. Never wait for more records.
     flush_animation()
     if now < next_poll then return end

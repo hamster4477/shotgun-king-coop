@@ -159,7 +159,7 @@ append("_update",function()
         and not mode.coop_native_turn_in_progress
         and not mode.coop_auto_select_knight_pending
         and not mode.coop_manual_king_enemy_turn_pending
-        and (type(events)~="table" or #events==0) then
+        and (playing==true or type(events)~="table" or #events==0) then
         n.king_lock_since=n.king_lock_since or time()
         if time()-n.king_lock_since>=3 then
             n.king_lock_since=nil
@@ -201,6 +201,23 @@ append("_update",function()
     end
 end,"online_state_dump")
 end
+local function finish_client_clip(n,c)
+    if not c then return end
+    n.clip_client=nil
+    onlinecoop_events_clear(n)
+    -- Discard already displayed fallback tweens without replaying spawn tracks.
+    if n.snapshot then
+        n.board_visible=(n.snapshot.board or 0)>0
+        for _,p in ipairs(n.snapshot.units) do n.seen_units[p[1]]=true end
+    end
+    for _,payload in ipairs(c.deferred or {}) do
+        local tag=sub(payload,1,3)
+        if tag=="C2," or tag=="C1," then onlinecoop_scenes_receive(payload)
+        elseif tag=="T1," then
+            if type(onlinecoop_net_receive_tear)=="function" then onlinecoop_net_receive_tear(payload) end
+        else onlinecoop_receive_cg(payload) end
+    end
+end
 local function abort_clip(reason)
     local n=mode.net
     if not n or not n.peer_ok then return false end
@@ -212,11 +229,11 @@ local function abort_clip(reason)
         return true
     end
     if n.role=="client" and n.clip_client then
-        local id=n.clip_client.id
+        local c=n.clip_client
+        local id=c.id
         send("X1,"..id)
         if (n.clip_received or 0)<id then n.clip_received=id end
-        n.clip_client=nil
-        onlinecoop_events_clear(n)
+        finish_client_clip(n,c)
         _log("[CLIP ABORT] client dropped id="..id.." ("..reason..")")
         return true
     end
@@ -291,6 +308,12 @@ function onlinecoop_playback_initialize()
     prepend("remove_buts",function()
         if mode.net==n then n.native_choice=nil end
     end,"online_clip_choice_end")
+    prepend("new_level",function()
+        if mode.net==n then n.native_choice=nil end
+    end,"online_clip_choice_level")
+    prepend("init_menu",function()
+        if mode.net==n then n.native_choice=nil end
+    end,"online_clip_choice_menu")
 end
 -- 1 = complete action, 0 = latest-frame catch-up. A mode change is committed
 -- only after any already announced clip has been played and acknowledged.
@@ -460,7 +483,17 @@ function onlinecoop_playback_host_tick()
     end
     if c.closed and c.next>#c.frames and not c.ended then
         if send("J2,"..c.id..","..#c.frames..","..c.duration..","..(c.capped and 1 or 0)) then
-            c.ended=true; c.frames={}; c.bytes=0;c.last=nil
+            c.ended=true; c.ended_at=time(); c.frames={}; c.bytes=0;c.last=nil
+        end
+    end
+    -- If the guest fails to acknowledge a finished clip (e.g. a dropped/rejected
+    -- packet or stalled playback), never leave 1P permanently locked out of moving.
+    -- Scale the budget with the clip's own duration so long Boss cinematics finish.
+    if c.ended and not mode.coop_pause_menu_open then
+        c.ended_at=c.ended_at or time()
+        local ack_budget=max(20,(c.duration or 0)/1000*2+15)
+        if time()-c.ended_at>=ack_budget then
+            abort_clip("ack timeout")
         end
     end
 end
@@ -482,7 +515,7 @@ function onlinecoop_playback_receive(payload)
         local a=onlinecoop_net_numbers(sub(payload,4),1,10000000)
         if not a then return false end
         if (n.clip_received or 0)<a[1] then n.clip_received=a[1] end
-        if n.clip_client then n.clip_client=nil; onlinecoop_events_clear(n) end
+        if n.clip_client then finish_client_clip(n,n.clip_client) end
         _log("[CLIP GIVEUP] client dropped id="..a[1].." (host cancelled)")
         return true
     end
@@ -550,7 +583,8 @@ end
 function onlinecoop_playback_defer(payload)
     local n=mode.net; local c=n.clip_client
     if n.role~="client" or not c then return false end
-    if sub(payload,1,3)~="C2," and sub(payload,1,3)~="C1," and sub(payload,1,3)~="G3," then return false end
+    local tag=sub(payload,1,3)
+    if tag~="C2," and tag~="C1," and tag~="G3," and tag~="T1," then return false end
     if #c.deferred<16 then add(c.deferred,payload) end
     return true
 end
@@ -609,14 +643,5 @@ function onlinecoop_playback_client_tick()
     remember_buffer(n,c)
     _log("[CLIP PLAYED] id="..c.id.." frames="..c.index.." capped="..tostr(c.capped)
         .." elapsed_ms="..flr((time()-c.play_started)*1000))
-    n.clip_client=nil
-    onlinecoop_events_clear(n)
-    -- Discard already displayed fallback tweens without replaying spawn tracks.
-    if n.snapshot then
-        n.board_visible=(n.snapshot.board or 0)>0
-        for _,p in ipairs(n.snapshot.units) do n.seen_units[p[1]]=true end
-    end
-    for _,payload in ipairs(c.deferred) do
-        if sub(payload,1,3)=="C2," or sub(payload,1,3)=="C1," then onlinecoop_scenes_receive(payload) else onlinecoop_receive_cg(payload) end
-    end
+    finish_client_clip(n,c)
 end

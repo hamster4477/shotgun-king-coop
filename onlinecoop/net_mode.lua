@@ -1,5 +1,5 @@
 -- Included in the mode environment, not run as received network code.
-local ONLINE_BUILD = "unified72lan3"
+local ONLINE_BUILD = "unified72lan6"
 local function net_join(values,separator)
     local text=""
     for i,v in ipairs(values) do text=text .. (i>1 and separator or "") .. v end
@@ -35,16 +35,26 @@ function onlinecoop_remember_knight_events()
 end
 function onlinecoop_knight_events_waiting()
     local n=mode.net;local pending=n.knight_waiting_events
-    if not pending then return false end
-    local same=pending.floor==mode.lvl and pending.turn==mode.turns
-        and pending.queue==events and #pending.items==#events
-    if same then
-        for i,event in ipairs(events) do
-            if pending.items[i]~=event then same=false;break end
+    if pending then
+        local same=pending.floor==mode.lvl and pending.turn==mode.turns
+            and pending.queue==events and #pending.items==#events
+        if same then
+            for i,event in ipairs(events) do
+                if pending.items[i]~=event then same=false;break end
+            end
         end
+        if same then return mode.coop_selected=="king" end
+        n.knight_waiting_events=nil
     end
-    if not same then n.knight_waiting_events=nil;return false end
-    return mode.coop_selected=="king"
+    -- Native play_events() only runs at the start of play() (when playing==false).
+    -- Any event queued while playing==true (e.g. a Knight kill, sweep, charge, or
+    -- delayed callback) cannot drain until 1P acts; treating it as animating would
+    -- hold clip_host open and block 1P's input forever.
+    return playing==true and mode.coop_selected=="king"
+        and not mode.coop_native_turn_in_progress
+        and not mode.coop_king_move_input_locked
+        and not coop_floor_is_ending()
+        and not (hero and hero.in_move)
 end
 
 function onlinecoop_net_phase()
@@ -96,6 +106,34 @@ end
 function onlinecoop_net_soul_usable(soul)
     return coop_knight_soul_usable(soul)
 end
+function onlinecoop_net_card_index(id)
+    for i,card in ipairs(CARDS) do if card.id==id then return i end end
+end
+-- tear_apart is host-only, so the guest is told where and which face to tear
+-- and mirrors the two native stages locally. Nothing authoritative crosses.
+function onlinecoop_net_tear(card)
+    local n=mode and mode.net
+    if not n or n.role~="host" or not n.peer_ok or not onlinecoop_lan
+        or onlinecoop_lan.status~="connected" or not card or not card.sl then return end
+    local index=onlinecoop_net_card_index(card.id)
+    if not index then return end
+    n.tear_serial=(n.tear_serial or 0)+1
+    local body="T1,"..n.tear_serial..","..net_int(card.sl.x)..","..net_int(card.sl.y)
+        ..","..index..","..net_int(card.gid,CARDS[index].gid)
+    onlinecoop_lan.send("data",body)
+end
+function onlinecoop_net_receive_tear(payload)
+    local n=mode and mode.net
+    if not n or n.role~="client" or sub(payload,1,3)~="T1," then return false end
+    local a=onlinecoop_net_numbers(sub(payload,4),5,1000000)
+    if a and a[1]>(n.tear_serial or 0) and a[2]<=1024 and a[3]<=1024
+        and CARDS[a[4]] and a[5]<=199 then
+        n.tear_serial=a[1]
+        onlinecoop_tear_fx(a[2],a[3],a[5],CARDS[a[4]].spsheet)
+        return true
+    end
+    return false
+end
 function onlinecoop_net_moves(knight)
     if coop_knight_soul_ready(knight) then return coop_get_knight_input_targets(knight) end
     return coop_get_knight_move_targets(knight)
@@ -122,17 +160,22 @@ function onlinecoop_net_state()
     local header=net_join({mode.lvl or 0,mode.turns or 0,phase,n.epoch,
         onlinecoop_net_id(hero),onlinecoop_net_id(knight),n.board_serial or 0},",")
     local units,moves,attacks,deck,slots,terrain={},{},{},{},{},{}
-    local seen_pieces={}
+    local seen_pieces,seen_cells={},{}
     local selected=0
     if onlinecoop_presentation_active() then
         for y=0,7 do for x=0,7 do
             local sq=gsq(x,y)
             local p=coop_piece_on_square(sq)
-            if p and not seen_pieces[p] and not p.dead and (not p.hp or p.hp>0) then
-                seen_pieces[p]=true
-                units[#units+1]=net_join({onlinecoop_net_id(p),p.sq.px,p.sq.py,net_int(p.type),net_int(p.team),
-                    net_int(p.hp,1),p.ready and 1 or 0,net_int(p.cd),net_int(p.hp_max or p.max_hp,p.hp or 1),
-                    p.coop_phantom and 1 or 0},",")
+            if p and p.sq and not seen_pieces[p] and not p.dead and (not p.hp or p.hp>0) then
+                local px,py=p.sq.px,p.sq.py
+                local cell=type(px)=="number" and type(py)=="number"
+                    and px>=0 and px<=7 and py>=0 and py<=7 and (px+py*8) or nil
+                if cell and not seen_cells[cell] then
+                    seen_pieces[p]=true; seen_cells[cell]=true
+                    units[#units+1]=net_join({onlinecoop_net_id(p),px,py,net_int(p.type),min(1,net_int(p.team)),
+                        net_int(p.hp,1),p.ready and 1 or 0,net_int(p.cd),net_int(p.hp_max or p.max_hp,p.hp or 1),
+                        p.coop_phantom and 1 or 0},",")
+                end
             end
             local ground=coop_has_barricade(sq) and 1 or (sq.moat and 2 or ((sq.penta or sq.pentagram) and 3 or 0))
             if ground>0 then terrain[#terrain+1]=x..","..y..","..ground end
@@ -151,16 +194,24 @@ function onlinecoop_net_state()
                 slots[#slots+1]=net_join({i,net_int(soul.id),onlinecoop_net_soul_usable(soul) and 1 or 0,soul.id~=nil and 1 or 0},",")
             end
         end
-        -- Catalog IDs identify card types, not owned copies. Read native slots
-        -- in their actual order so repeated cards occupy separate client slots.
+        -- Catalog IDs identify card types, not owned copies. Slot coordinates
+        -- travel with each copy, and a zero id marks an empty slot: the guest
+        -- then paints the native slot frame in place instead of packing the
+        -- remaining cards together after a tear.
         local catalog={}
         for i,card in ipairs(CARDS) do
             if card.id then catalog[card.id]=i end
         end
-        for _,card in ipairs(get_slot_cards(true)) do
-            local i=catalog[card.id]
+        for _,slot in ipairs(card_slots or {}) do
+            local x,y=net_int(slot.x),net_int(slot.y)
+            local card=slot.ca or slot.coop_duel_gift
+            local i=card and catalog[card.id]
             if i then
-                deck[#deck+1]=net_join({i,net_int(card.gid,CARDS[i].gid),net_int(card.team,CARDS[i].team)},",")
+                deck[#deck+1]=net_join({i,net_int(card.gid,CARDS[i].gid),
+                    net_int(card.team,CARDS[i].team),x,y,
+                    card.flipped and 1 or 0},",")
+            else
+                deck[#deck+1]=net_join({0,0,net_int(slot.team),x,y,0},",")
             end
         end
         n.owned_deck=deck
@@ -197,32 +248,36 @@ function onlinecoop_net_numbers(text, count, maximum)
 end
 
 function onlinecoop_net_snapshot(payload)
+    local function reject(why)
+        if _log then _log("[ONLINE SNAPSHOT REJECT] reason="..why) end
+        return false
+    end
     local chunks=net_split(payload,":")
-    if #chunks~=9 then return false end
+    if #chunks~=9 then return reject("chunks") end
     local revision=match(chunks[1],"^S2,(%d+)$")
     if not revision or #revision>9 or tonum(revision)<=mode.net.revision then return false end
     local h=onlinecoop_net_numbers(chunks[2],7,1000000)
-    if not h or h[3]>8 then return false end
+    if not h or h[3]>8 then return reject("header") end
     local snapshot={floor=h[1],turn=h[2],phase=h[3],epoch=h[4],king=h[5],knight=h[6],board=h[7],units={},moves={},attacks={}}
     if chunks[3]~="-" then
         local ids,occupied={},{}
         for _,record in ipairs(net_split(chunks[3],"_")) do
             local p=onlinecoop_net_numbers(record,10,1000000)
-            if not p or p[1]<1 or p[2]>7 or p[3]>7 or p[5]>1 or p[7]>1 or p[10]>1 then return false end
+            if not p or p[1]<1 or p[2]>7 or p[3]>7 or p[5]>1 or p[7]>1 or p[10]>1 then return reject("unit") end
             local cell=p[2]+p[3]*8
-            if ids[p[1]] or occupied[cell] then return false end
+            if ids[p[1]] or occupied[cell] then return reject("unit_dup") end
             ids[p[1]],occupied[cell]=true,true
             snapshot.units[#snapshot.units+1]=p
         end
-        if #snapshot.units>64 then return false end
+        if #snapshot.units>64 then return reject("unit_count") end
     end
     for index=4,5 do
         if chunks[index]~="-" then
             local records=net_split(chunks[index],"_")
-            if #records>64 then return false end
+            if #records>64 then return reject("target_count") end
             for _,record in ipairs(records) do
                 local p=onlinecoop_net_numbers(record,2,7)
-                if not p then return false end
+                if not p then return reject("target") end
                 local targets=index==4 and snapshot.moves or snapshot.attacks
                 targets[#targets+1]=p
             end
@@ -230,31 +285,37 @@ function onlinecoop_net_snapshot(payload)
     end
     snapshot.ui=onlinecoop_net_numbers(chunks[6],20,1000000)
     if not snapshot.ui or snapshot.ui[9]>12 or snapshot.ui[10]>2 or snapshot.ui[11]>12
-        or snapshot.ui[12]>1 or snapshot.ui[13]>8 or snapshot.ui[14]>8 then return false end
+        or snapshot.ui[12]>1 or snapshot.ui[13]>8 or snapshot.ui[14]>8 then return reject("ui") end
     snapshot.souls,snapshot.cards,snapshot.terrain={},{},{}
     for index=7,9 do
         if chunks[index]~="-" then
             local records=net_split(chunks[index],"_")
-            if #records>(index==7 and 12 or (index==8 and 256 or 64)) then return false end
+            if #records>(index==7 and 12 or (index==8 and 256 or 64)) then return reject("list_count_"..index) end
             local seen={}
             for _,record in ipairs(records) do
-                local p=onlinecoop_net_numbers(record,index==7 and 4 or 3,1000000)
-                if not p then return false end
+                local p=onlinecoop_net_numbers(record,index==7 and 4 or (index==8 and 6 or 3),1000000)
+                if not p then return reject("list_num_"..index) end
                 if index==7 then
-                    if p[1]<1 or p[1]>12 or p[2]>5 or p[3]>1 or p[4]>1 or seen[p[1]] then return false end
+                    -- Accept any valid piece soul id (including Slayer=12, Warden=13,
+                    -- or custom piece types) rather than rejecting snapshots on higher ids.
+                    if p[1]<1 or p[1]>12 or p[2]>64 or p[3]>1 or p[4]>1 or seen[p[1]] then return reject("soul_"..p[2]) end
                     snapshot.souls[#snapshot.souls+1]=p
                 elseif index==8 then
-                    if not CARDS[p[1]] or p[2]>199 or p[3]>1 then return false end
+                    if p[4]>1024 or p[5]>1024 or p[6]>1 then return reject("card_pos") end
+                    if p[1]==0 then
+                        if p[2]~=0 then return reject("card_empty") end
+                    elseif not CARDS[p[1]] or p[2]>299 then return reject("card_id") end
+                    if p[3]>1 then return reject("card_team") end
                     snapshot.cards[#snapshot.cards+1]=p
                 else
-                    if p[1]>7 or p[2]>7 or p[3]<1 or p[3]>3 then return false end
+                    if p[1]>7 or p[2]>7 or p[3]<1 or p[3]>3 then return reject("terrain") end
                     snapshot.terrain[#snapshot.terrain+1]=p
                 end
                 seen[p[1]]=true
             end
         end
     end
-    if #snapshot.souls~=snapshot.ui[9] then return false end
+    if #snapshot.souls~=snapshot.ui[9] then return reject("soul_count") end
     snapshot.received=time()
     local old=mode.net.snapshot
     if old and old.floor==snapshot.floor then
@@ -264,7 +325,7 @@ function onlinecoop_net_snapshot(payload)
         end
         if snapshot.ui[11]~=old.ui[11] then sfx(snapshot.ui[11]>0 and "menu_in" or "menu_out",.6) end
         for i,slot in ipairs(snapshot.souls) do
-            if old.souls[i] and old.souls[i][2]>0 and slot[2]==0 then
+            if old.souls[i] and old.souls[i][4]==1 and slot[4]==0 then
                 mode.net.soul_fx={index=i,started=time()}
             end
         end
@@ -435,6 +496,8 @@ function onlinecoop_net_tick()
             elseif sub(payload,1,3)=="F1," then onlinecoop_board_frame_receive(payload)
             elseif sub(payload,1,3)=="F3," then onlinecoop_board_ack_receive(payload)
             elseif sub(payload,1,3)=="C2," or sub(payload,1,3)=="C1," or sub(payload,1,3)=="K1," or sub(payload,1,3)=="B1," then onlinecoop_scenes_receive(payload)
+            elseif n.role=="client" and sub(payload,1,3)=="T1," then
+                onlinecoop_net_receive_tear(payload)
             elseif n.role=="host" and sub(payload,1,3)=="R1," then onlinecoop_net_apply_request(payload)
             elseif n.role=="host" and sub(payload,1,3)=="H1," then
                 local a=onlinecoop_net_numbers(sub(payload,4),3,127)
@@ -509,7 +572,6 @@ function onlinecoop_net_initialize()
     defbtn("online_my",0,"m:y")
     defbtn("online_skip",0,"k:tab")
     defbtn("online_cancel",0,"m:rb")
-    defbtn("online_cards",0,"k:c")
     defbtn("online_soul_page",0,"k:v")
     defbtn("online_pause",0,"k:escape")
     defbtn("online_ping",0,"k:e")

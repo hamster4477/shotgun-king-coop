@@ -52,7 +52,9 @@ function onlinecoop_results_tick()
         mode.coop_stats_screen=nil
         n.wait_game=nil;n.runner_best=nil;n.rhythm_best=nil
         n.board_native=nil;n.boss_visual=nil;n.soul_fx=nil
-        n.card_page=0;n.soul_page=0
+        n.soul_page=0
+        n.tear_fx=nil
+        n.card_flip=nil
         n.pending=nil;n.await_revision=nil;n.last_result=nil
         remove_buts();reset();btnclr()
         onlinecoop_events_clear(n)

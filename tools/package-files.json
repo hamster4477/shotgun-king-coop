@@ -1,8 +1,8 @@
 [
- "LICENSE",
  "Configure Steam Launch.vbs",
  "Configure-SteamLaunch.ps1",
  "InstallPaths.psm1",
+ "LICENSE",
  "Lan-Endpoint.ps1",
  "Lan-GameBroker.ps1",
  "README.md",
@@ -71,6 +71,7 @@
  "script.lua",
  "shared/actions.lua",
  "shared/cards.lua",
+ "shared/checkpoint.lua",
  "shared/core.lua",
  "shared/royal_cards.lua",
  "shared/turn_indicator.lua",

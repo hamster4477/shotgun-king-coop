@@ -53,7 +53,7 @@ function coop_install_royal_cards()
         if e and e.coop_deflect_saved_tempo then e.tempo=e.coop_deflect_saved_tempo;e.coop_deflect_saved_tempo=nil end
     end,"coop_deflect_tempo_after")
     prepend("hit",function(e,dmg,at)
-        if not coop_deflect_active(e) then return end
+        if pause or not coop_deflect_active(e) then return end
         at=at or {}
         if e.coop_deflect_break_guard then
             e.coop_deflect_break_guard=nil
@@ -76,11 +76,25 @@ function coop_install_royal_cards()
         end
         if broke or (at.bullet and not e.coop_deflect_broken and e.ready~=true) then
             -- The native shield check returns before HP/death/escape effects.
+            -- Preserve any native shield so Deflect Armor never strips it, and
+            -- mark the temporary protection so a subsequent different hit clears it.
+            e.coop_deflect_break_guard=true
+            if e.shield then
+                e.coop_deflect_saved_shield=e.shield
+                e.coop_deflect_saved_shield_lost=e.shield_lost
+            end
             e.c_protected=16
         end
     end,"coop_deflect_hit")
     append("hit",function(e)
-        if not e or not e.coop_deflect_cap_override then return end
+        if not e then return end
+        if e.coop_deflect_saved_shield~=nil then
+            e.shield=e.coop_deflect_saved_shield
+            e.shield_lost=e.coop_deflect_saved_shield_lost
+            e.coop_deflect_saved_shield=nil
+            e.coop_deflect_saved_shield_lost=nil
+        end
+        if not e.coop_deflect_cap_override then return end
         local lost=max(0,(e.coop_deflect_before_hp or e.hp)-e.hp)
         e.coop_deflect_shot_damage=(e.coop_deflect_shot_damage or 0)+lost
         local cap=e.coop_deflect_saved_cap
